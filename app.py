@@ -1,184 +1,118 @@
 import streamlit as st
 import pandas as pd
 import numpy as np
+import akshare as ak
+from datetime import datetime
+from streamlit_autorefresh import st_autorefresh
 
-st.set_page_config(page_title="A股 + ETF 量化模拟交易", page_icon="📈", layout="wide")
-st.title("📈 A股 + ETF 智能量化模拟交易系统")
-st.caption("第一阶段 MVP｜自动选股 · 自动信号 · 自动模拟买卖｜仅模拟，不连接真实证券账户")
+st.set_page_config(page_title="A股ETF分钟行情测试", page_icon="📈", layout="wide")
+st.title("A股 + ETF 免费分钟行情测试")
+st.caption("仅用于数据接入测试和模拟研究；不连接证券账户，不构成投资建议。")
 
-REQUIRED = ["date", "symbol", "name", "asset_type", "open", "high", "low", "close", "volume", "amount"]
+N_STOCK, N_ETF, B_STOCK, B_ETF = 100, 20, 10, 2
 
-def prepare_data(df):
-    missing = [c for c in REQUIRED if c not in df.columns]
-    if missing:
-        raise ValueError("缺少字段：" + ", ".join(missing))
-    x = df.copy()
-    x["date"] = pd.to_datetime(x["date"])
-    for c in ["open", "high", "low", "close", "volume", "amount"]:
-        x[c] = pd.to_numeric(x[c], errors="coerce")
-    x = x.dropna(subset=["date", "symbol", "close", "open", "volume", "amount"])
-    x = x.sort_values(["symbol", "date"]).reset_index(drop=True)
-    return x
+@st.cache_data(ttl=600, show_spinner=False)
+def universes():
+    s = ak.stock_zh_a_spot_em()
+    e = ak.fund_etf_spot_em()
+    s["成交额"] = pd.to_numeric(s["成交额"], errors="coerce")
+    e["成交额"] = pd.to_numeric(e["成交额"], errors="coerce")
+    s = s[~s["名称"].astype(str).str.contains("ST|退", na=False)]
+    s = s.sort_values("成交额", ascending=False).head(N_STOCK)
+    e = e.sort_values("成交额", ascending=False).head(N_ETF)
+    return ([(str(r["代码"]).zfill(6), str(r["名称"])) for _, r in s.iterrows()],
+            [(str(r["代码"]).zfill(6), str(r["名称"])) for _, r in e.iterrows()])
 
-def add_indicators(df):
-    frames = []
-    for symbol, g in df.groupby("symbol", sort=False):
-        g = g.copy()
-        g["ma5"] = g["close"].rolling(5).mean()
-        g["ma20"] = g["close"].rolling(20).mean()
-        g["ret5"] = g["close"].pct_change(5)
-        g["vol_ma5"] = g["volume"].rolling(5).mean()
-        g["vol_ratio"] = g["volume"] / g["vol_ma5"].replace(0, np.nan)
-        # 仅为公开 OHLCV 数据构造的资金活跃度代理，不是真实机构/主力资金流
-        g["money_proxy"] = np.sign(g["close"].diff()) * g["amount"]
-        g["money_proxy_5"] = g["money_proxy"].rolling(5).sum()
-        g["money_proxy_prev5"] = g["money_proxy"].shift(5).rolling(5).sum()
-        g["score"] = (
-            (g["close"] > g["ma5"]).astype(int) * 20
-            + (g["ma5"] > g["ma20"]).astype(int) * 25
-            + (g["ret5"] > 0.02).astype(int) * 20
-            + (g["vol_ratio"] > 1.3).astype(int) * 15
-            + (g["money_proxy_5"] > 0).astype(int) * 10
-            + (g["money_proxy_5"] > g["money_proxy_prev5"]).astype(int) * 10
-        )
-        g["buy_signal"] = (g["score"] >= 70) & (g["close"] > g["ma20"])
-        g["sell_signal"] = (g["close"] < g["ma5"]) | (g["score"] < 35)
-        frames.append(g)
-    return pd.concat(frames).sort_values(["date", "symbol"]).reset_index(drop=True)
+def clean(df, code, name, kind):
+    if df is None or df.empty:
+        return pd.DataFrame()
+    x = df.rename(columns={"时间":"时间","开盘":"开盘","最高":"最高","最低":"最低",
+                           "收盘":"收盘","成交量":"成交量","成交额":"成交额"}).copy()
+    x["时间"] = pd.to_datetime(x["时间"], errors="coerce")
+    for c in ["开盘","最高","最低","收盘","成交量","成交额"]:
+        x[c] = pd.to_numeric(x[c], errors="coerce") if c in x else np.nan
+    x = x.dropna(subset=["时间","收盘"]).sort_values("时间")
+    if x.empty:
+        return x
+    x["代码"], x["名称"], x["类别"] = code, name, kind
+    x["MA5"] = x["收盘"].rolling(5, min_periods=2).mean()
+    x["MA10"] = x["收盘"].rolling(10, min_periods=3).mean()
+    x["观察信号"] = np.where((x["收盘"] > x["MA5"]) & (x["MA5"] > x["MA10"]),
+                           "观察买入候选", np.where(x["收盘"] < x["MA5"], "观察卖出", "观望"))
+    return x[["时间","代码","名称","类别","开盘","最高","最低","收盘","成交量","成交额","MA5","MA10","观察信号"]]
 
-def run_backtest(data, initial_cash=100000, max_positions=5, max_weight=0.10,
-                 risk_budget=0.005, daily_loss_limit=0.02, fee_rate=0.0003,
-                 slippage=0.001):
-    cash = float(initial_cash)
-    positions = {}
-    trades = []
-    daily_rows = []
-    peak = initial_cash
-    paused = False
-    dates = sorted(data["date"].unique())
+@st.cache_data(ttl=45, show_spinner=False)
+def stock_min(code):
+    prefix = "sh" if code.startswith("6") else "sz"
+    return ak.stock_zh_a_hist_min_em(symbol=prefix+code, period="1", adjust="")
 
-    # 信号在当日收盘后计算，下一交易日开盘模拟成交，避免使用未来数据
-    by_date = {d: g.set_index("symbol") for d, g in data.groupby("date")}
-    for i, day in enumerate(dates):
-        today = by_date[day]
-        # 次日开盘执行前一日信号
-        if i > 0 and not paused:
-            prev = by_date[dates[i-1]]
-            # 先处理卖出
-            for sym in list(positions):
-                if sym in prev.index and bool(prev.loc[sym, "sell_signal"]) and sym in today.index:
-                    row = today.loc[sym]
-                    p = positions.pop(sym)
-                    px = float(row["open"]) * (1 - slippage)
-                    qty = p["qty"]
-                    gross = qty * px
-                    fee = gross * fee_rate
-                    cash += gross - fee
-                    trades.append([day, sym, p["name"], "卖出", qty, px, fee, "前一交易日卖出信号"])
-            # 再处理买入
-            candidates = prev[prev["buy_signal"]].sort_values("score", ascending=False)
-            for sym, sig in candidates.iterrows():
-                if len(positions) >= max_positions or sym in positions or sym not in today.index:
-                    continue
-                row = today.loc[sym]
-                px = float(row["open"]) * (1 + slippage)
-                if not np.isfinite(px) or px <= 0:
-                    continue
-                equity = cash + sum(v["qty"] * (float(today.loc[s, "open"]) if s in today.index else v["last"]) for s, v in positions.items())
-                # 单笔风险预算用于仓位上限估算；暂以 5% 风险止损距离作为初始模型
-                risk_cash = equity * risk_budget
-                qty_by_risk = int(risk_cash / max(px * 0.05, 0.01))
-                qty_by_weight = int(equity * max_weight / px)
-                qty = min(qty_by_risk, qty_by_weight, int(cash / (px * (1 + fee_rate))))
-                # A股按100股整数手；ETF先采用100份整数单位的保守统一模拟规则
-                qty = (qty // 100) * 100
-                if qty <= 0:
-                    continue
-                cost = qty * px
-                fee = cost * fee_rate
-                cash -= cost + fee
-                positions[sym] = {"qty": qty, "entry": px, "name": str(sig["name"]), "last": px}
-                trades.append([day, sym, str(sig["name"]), "买入", qty, px, fee, "前一交易日买入信号"])
-        # 收盘估值
-        market_value = 0.0
-        for sym, p in positions.items():
-            if sym in today.index:
-                p["last"] = float(today.loc[sym, "close"])
-            market_value += p["qty"] * p["last"]
-        equity = cash + market_value
-        peak = max(peak, equity)
-        drawdown = equity / peak - 1 if peak else 0
-        daily_rows.append([day, cash, market_value, equity, equity / initial_cash - 1, drawdown, len(positions)])
-        day_return = (daily_rows[-1][3] / daily_rows[-2][3] - 1) if len(daily_rows) > 1 else 0
-        if day_return <= -daily_loss_limit:
-            paused = True
+@st.cache_data(ttl=45, show_spinner=False)
+def etf_min(code):
+    return ak.fund_etf_hist_min_em(symbol=code, period="1", adjust="")
 
-    # 最后一天按收盘价估值，不强制平仓
-    curve = pd.DataFrame(daily_rows, columns=["日期", "现金", "持仓市值", "总资产", "累计收益率", "回撤", "持仓数"])
-    ledger = pd.DataFrame(trades, columns=["日期", "代码", "名称", "方向", "数量", "模拟成交价", "费用", "原因"])
-    return curve, ledger, positions, cash
+if "bars" not in st.session_state:
+    st.session_state.bars = {}
+if "errors" not in st.session_state:
+    st.session_state.errors = []
 
 with st.sidebar:
-    st.header("模拟账户设置")
-    initial_cash = st.number_input("初始模拟资金（元）", min_value=10000, value=100000, step=10000)
-    max_positions = st.slider("最多持仓数量", 1, 10, 5)
-    max_weight = st.slider("单只标的最大仓位", 0.02, 0.30, 0.10, 0.01)
-    risk_budget = st.slider("单笔风险预算（占权益）", 0.001, 0.02, 0.005, 0.001)
-    daily_loss_limit = st.slider("单日亏损暂停阈值", 0.005, 0.05, 0.02, 0.005)
-    fee_rate = st.number_input("模拟费率（单边，简化参数）", min_value=0.0, value=0.0003, format="%.4f")
-    slippage = st.number_input("模拟滑点", min_value=0.0, value=0.001, format="%.4f")
+    st.header("扫描设置")
+    st.write("目标池：100只A股 + 20只ETF")
+    st.write("每轮：10只A股 + 2只ETF")
+    auto = st.checkbox("页面打开时每60秒刷新", value=False)
+    go = st.button("立即获取当前批次", type="primary")
+    st.caption("建议先手动测试。公开数据源可能限流，失败后请等待，不要连续点击。")
 
-st.subheader("1. 导入行情数据")
-st.write("上传 CSV。第一版使用日线数据；建议至少包含 60 个交易日。")
-uploaded = st.file_uploader("选择行情 CSV", type=["csv"])
-st.caption("字段：date,symbol,name,asset_type,open,high,low,close,volume,amount。金额 amount 建议使用人民币元。")
+if auto:
+    st_autorefresh(interval=60_000, key="refresh")
 
-if uploaded:
-    try:
-        raw = pd.read_csv(uploaded)
-        data = add_indicators(prepare_data(raw))
-        st.success(f"已载入 {data['symbol'].nunique()} 个标的，{data['date'].nunique()} 个交易日。")
-        latest_day = data["date"].max()
-        latest = data[data["date"] == latest_day].sort_values("score", ascending=False)
-        st.subheader(f"2. 最新选股扫描（数据日期：{latest_day:%Y-%m-%d}）")
-        view = latest[["symbol", "name", "asset_type", "close", "score", "vol_ratio", "ret5", "buy_signal", "sell_signal"]].copy()
-        view.columns = ["代码", "名称", "类别", "收盘价", "评分", "量比", "5日涨跌幅", "买入候选", "卖出信号"]
-        view["5日涨跌幅"] = (view["5日涨跌幅"] * 100).round(2).astype(str) + "%"
-        st.dataframe(view.head(30), use_container_width=True, hide_index=True)
-        st.caption("资金活跃度是 OHLCV 代理指标，不等同于交易所披露的机构资金流或真实主力持仓。")
+try:
+    stocks, etfs = universes()
+    batches = max((len(stocks)+B_STOCK-1)//B_STOCK, (len(etfs)+B_ETF-1)//B_ETF, 1)
+    slot = int(datetime.now().timestamp()//60) % batches
+    sb = stocks[slot*B_STOCK:(slot+1)*B_STOCK]
+    eb = etfs[slot*B_ETF:(slot+1)*B_ETF]
+    a,b,c = st.columns(3)
+    a.metric("A股观察池", f"{len(stocks)}/100")
+    b.metric("ETF观察池", f"{len(etfs)}/20")
+    c.metric("轮询批次", f"{slot+1}/{batches}")
+    st.caption("当前批次：" + "、".join(x[0] for x in sb+eb))
+    if go or auto:
+        errors, tasks = [], [("A股",x) for x in sb] + [("ETF",x) for x in eb]
+        bar = st.progress(0)
+        for i, (kind, (code,name)) in enumerate(tasks):
+            try:
+                raw = stock_min(code) if kind == "A股" else etf_min(code)
+                result = clean(raw, code, name, kind)
+                if not result.empty:
+                    st.session_state.bars[code] = result.tail(30)
+                else:
+                    errors.append(f"{kind} {code}：暂无分钟数据")
+            except Exception as ex:
+                errors.append(f"{kind} {code}：{str(ex)[:120]}")
+            bar.progress((i+1)/len(tasks))
+        st.session_state.errors = errors
+        st.session_state.last = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    if "last" in st.session_state:
+        st.caption("最近获取时间：" + st.session_state.last)
+    if st.session_state.bars:
+        data = pd.concat(st.session_state.bars.values(), ignore_index=True)
+        latest = data.sort_values("时间").groupby("代码", as_index=False).tail(1)
+        st.subheader("已获取标的最新分钟数据")
+        st.dataframe(latest.sort_values("成交额", ascending=False), use_container_width=True, hide_index=True)
+        st.subheader("最近分钟记录")
+        st.dataframe(data.sort_values("时间", ascending=False).head(100), use_container_width=True, hide_index=True)
+        st.download_button("下载分钟数据CSV", data.to_csv(index=False).encode("utf-8-sig"),
+                           "minute_data.csv", "text/csv")
+    else:
+        st.info("还没有分钟数据。点击左侧“立即获取当前批次”开始。")
+    if st.session_state.errors:
+        with st.expander("本轮错误提示", expanded=True):
+            for msg in st.session_state.errors:
+                st.write("• " + msg)
+except Exception as ex:
+    st.error("免费行情读取失败：" + str(ex))
+    st.info("可能是公开数据源限流、网络访问受限或接口变化。请稍后重试。")
 
-        st.subheader("3. 自动模拟回测")
-        if st.button("运行模拟交易", type="primary"):
-            curve, ledger, positions, cash = run_backtest(
-                data, initial_cash, max_positions, max_weight, risk_budget,
-                daily_loss_limit, fee_rate, slippage
-            )
-            final_equity = float(curve.iloc[-1]["总资产"])
-            total_ret = final_equity / initial_cash - 1
-            max_dd = float(curve["回撤"].min())
-            c1, c2, c3 = st.columns(3)
-            c1.metric("期末模拟资产", f"¥{final_equity:,.2f}")
-            c2.metric("累计收益率", f"{total_ret:.2%}")
-            c3.metric("最大回撤", f"{max_dd:.2%}")
-            st.line_chart(curve.set_index("日期")[["总资产"]])
-            st.subheader("每日账户曲线")
-            st.dataframe(curve.tail(30), use_container_width=True, hide_index=True)
-            st.subheader("模拟成交记录")
-            st.dataframe(ledger, use_container_width=True, hide_index=True)
-            st.subheader("期末持仓")
-            if positions:
-                pview = pd.DataFrame([{"代码": k, "名称": v["name"], "数量": v["qty"], "成本价": v["entry"], "最新估值价": v["last"]} for k,v in positions.items()])
-                st.dataframe(pview, use_container_width=True, hide_index=True)
-            else:
-                st.info("回测结束时没有持仓。")
-            st.download_button("下载成交记录 CSV", ledger.to_csv(index=False).encode("utf-8-sig"), "paper_trades.csv", "text/csv")
-    except Exception as e:
-        st.error(f"数据处理失败：{e}")
-else:
-    st.info("请先上传行情 CSV。尚未连接实时行情，因此当前不会显示实时选股或真实资金流向。")
-    st.subheader("示例 CSV 格式")
-    sample = pd.DataFrame([
-        ["2026-01-05","600000","浦发银行","股票",10.0,10.2,9.9,10.1,1200000,12000000],
-        ["2026-01-06","600000","浦发银行","股票",10.1,10.3,10.0,10.2,1500000,15300000],
-    ], columns=REQUIRED)
-    st.dataframe(sample, use_container_width=True, hide_index=True)
+st.warning("每轮只请求10只股票和2只ETF，约10轮覆盖目标池；不是120只每分钟全部更新。"
+           "免费公开行情不保证实时性、完整性和连续可用。均线信号仅用于观察，不能识别真实主力资金。")

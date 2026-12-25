@@ -1,3 +1,1 @@
-streamlit>=1.32
-pandas>=2.0
-numpy>=1.24
+streamlit>=1.32\npandas>=2.0\nnumpy>=1.24\nakshare>=1.16\nstreamlit-autorefresh>=1.0.1\n

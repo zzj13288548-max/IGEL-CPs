@@ -1,0 +1,1 @@
+将 app.py 和 requirements.txt 上传并替换 GitHub 仓库中的同名文件。\nStreamlit Cloud 自动重新部署后，打开应用，先手动点“立即获取当前批次”。\n每轮请求10只A股和2只ETF，约10轮覆盖100只A股和20只ETF。\n公开免费行情可能限流、延迟或中断；不适合实盘交易。\n
